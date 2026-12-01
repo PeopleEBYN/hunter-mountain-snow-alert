@@ -1,9 +1,12 @@
 
 import os
 import json
+import math
 import requests
+
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
 
 # ============================================================
 # CONFIGURATION
@@ -11,18 +14,26 @@ from zoneinfo import ZoneInfo
 
 TIMEZONE = ZoneInfo("America/New_York")
 
-FORECAST_HOURS = 72
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+
+TEST_MODE = os.getenv("TEST_MODE", "false").lower() == "true"
 
 SNOW_ALERT_THRESHOLD_IN = 0.5
-SNOW_UPDATE_THRESHOLD_IN = 0.75
+REPEAT_ALERT_INCREMENT_IN = 0.75
+
+FORECAST_HOURS = 72
+
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 STATE_FILE = "snow_state.json"
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Hunter's published base/summit elevations.
-# Coordinates are approximate forecast points.
+# ============================================================
+# HUNTER MOUNTAIN LOCATIONS
+# Approximate forecast locations
+# ============================================================
+
 LOCATIONS = {
     "Base": {
         "latitude": 42.2045,
@@ -38,14 +49,347 @@ LOCATIONS = {
     },
 }
 
+
 # ============================================================
-# WEATHER DATA
+# STATE MANAGEMENT
+# ============================================================
+
+def load_state():
+    """Load alert state from JSON file."""
+
+    if not os.path.exists(STATE_FILE):
+        return {
+            "locations": {
+                name: {
+                    "active_alert": False,
+                    "last_alert_inches": 0.0,
+                }
+                for name in LOCATIONS
+            }
+        }
+
+    try:
+        with open(STATE_FILE, "r") as file:
+            state = json.load(file)
+
+        # Handle older state file formats
+        if "locations" not in state:
+            old_state = state
+
+            state = {
+                "locations": {
+                    name: {
+                        "active_alert": False,
+                        "last_alert_inches": 0.0,
+                    }
+                    for name in LOCATIONS
+                }
+            }
+
+            # Preserve old alert state under Base
+            if "active_alert" in old_state:
+                state["locations"]["Base"] = {
+                    "active_alert": old_state.get(
+                        "active_alert", False
+                    ),
+                    "last_alert_inches": old_state.get(
+                        "last_alert_inches", 0.0
+                    ),
+                }
+
+        # Make sure both locations exist
+        for name in LOCATIONS:
+            state["locations"].setdefault(
+                name,
+                {
+                    "active_alert": False,
+                    "last_alert_inches": 0.0,
+                },
+            )
+
+        return state
+
+    except (json.JSONDecodeError, OSError):
+        return {
+            "locations": {
+                name: {
+                    "active_alert": False,
+                    "last_alert_inches": 0.0,
+                }
+                for name in LOCATIONS
+            }
+        }
+
+
+def save_state(state):
+    """Save alert state."""
+
+    with open(STATE_FILE, "w") as file:
+        json.dump(state, file, indent=4)
+
+
+# ============================================================
+# WET-BULB TEMPERATURE
+# Stull approximation
+# ============================================================
+
+def calculate_wet_bulb(temp_f, relative_humidity):
+    """
+    Estimate wet-bulb temperature using the Stull approximation.
+
+    Inputs:
+        temp_f: Temperature in Fahrenheit
+        relative_humidity: Relative humidity in percent
+
+    Output:
+        Wet-bulb temperature in Fahrenheit
+    """
+
+    temp_c = (temp_f - 32) * 5 / 9
+    rh = max(1, min(relative_humidity, 100))
+
+    wet_bulb_c = (
+        temp_c * math.atan(
+            0.151977 * math.sqrt(rh + 8.313659)
+        )
+        + math.atan(temp_c + rh)
+        - math.atan(rh - 1.676331)
+        + 0.00391838 * rh ** 1.5
+        * math.atan(0.023101 * rh)
+        - 4.686035
+    )
+
+    return wet_bulb_c * 9 / 5 + 32
+
+
+# ============================================================
+# SNOWMAKING CONDITIONS
+# ============================================================
+
+def assess_snowmaking(wet_bulb_f):
+    """Classify snowmaking conditions based on wet-bulb temperature."""
+
+    if wet_bulb_f <= 10:
+        return "Excellent", 5
+
+    elif wet_bulb_f <= 20:
+        return "Ideal", 5
+
+    elif wet_bulb_f <= 25:
+        return "Very favorable", 4
+
+    elif wet_bulb_f <= 27:
+        return "Marginal", 2
+
+    else:
+        return "Unfavorable", 0
+
+
+def analyze_snowmaking(forecast_hours):
+    """Analyze snowmaking opportunities during the forecast."""
+
+    favorable_hours = 0
+    ideal_hours = 0
+    marginal_hours = 0
+
+    favorable_windows = []
+    current_window = []
+
+    wet_bulb_values = []
+
+    for hour in forecast_hours:
+
+        wet_bulb = calculate_wet_bulb(
+            hour["temperature"],
+            hour["humidity"],
+        )
+
+        wet_bulb_values.append(wet_bulb)
+
+        if wet_bulb <= 20:
+            ideal_hours += 1
+            favorable_hours += 1
+            current_window.append(hour["time"])
+
+        elif wet_bulb <= 25:
+            favorable_hours += 1
+            current_window.append(hour["time"])
+
+        elif wet_bulb <= 27:
+            marginal_hours += 1
+
+            # Marginal hours are not included in favorable windows
+            if current_window:
+                favorable_windows.append(current_window)
+                current_window = []
+
+        else:
+            if current_window:
+                favorable_windows.append(current_window)
+                current_window = []
+
+    if current_window:
+        favorable_windows.append(current_window)
+
+    longest_window = max(
+        (len(window) for window in favorable_windows),
+        default=0,
+    )
+
+    average_wet_bulb = (
+        sum(wet_bulb_values) / len(wet_bulb_values)
+        if wet_bulb_values
+        else None
+    )
+
+    return {
+        "favorable_hours": favorable_hours,
+        "ideal_hours": ideal_hours,
+        "marginal_hours": marginal_hours,
+        "longest_window": longest_window,
+        "average_wet_bulb": average_wet_bulb,
+        "snowmaking_windows": favorable_windows,
+    }
+
+
+# ============================================================
+# SKI QUALITY RATING
+# ============================================================
+
+def calculate_ski_quality(
+    snowfall_inches,
+    average_temp,
+    average_wind,
+    max_gust,
+    rain_inches,
+    snowmaking_favorable_hours,
+):
+    """
+    Estimate ski quality from 1 to 5 stars.
+
+    Weighted scoring:
+        Natural snowfall: 35%
+        Temperature:       25%
+        Wind:              15%
+        Rain:              10%
+        Snowmaking:        15%
+
+    This is a forecast-based estimate, not a report
+    of actual trail conditions.
+    """
+
+    # --------------------------------------------------------
+    # Natural snowfall score
+    # --------------------------------------------------------
+
+    if snowfall_inches >= 12:
+        snow_score = 5
+    elif snowfall_inches >= 6:
+        snow_score = 4
+    elif snowfall_inches >= 3:
+        snow_score = 3
+    elif snowfall_inches >= 1:
+        snow_score = 2
+    elif snowfall_inches >= 0.5:
+        snow_score = 1
+    else:
+        snow_score = 0
+
+    # --------------------------------------------------------
+    # Temperature score
+    # --------------------------------------------------------
+
+    if average_temp <= 25:
+        temp_score = 5
+    elif average_temp <= 32:
+        temp_score = 4
+    elif average_temp <= 38:
+        temp_score = 3
+    elif average_temp <= 45:
+        temp_score = 2
+    else:
+        temp_score = 1
+
+    # --------------------------------------------------------
+    # Wind score
+    # --------------------------------------------------------
+
+    if average_wind <= 5 and max_gust <= 15:
+        wind_score = 5
+    elif average_wind <= 10 and max_gust <= 25:
+        wind_score = 4
+    elif average_wind <= 15 and max_gust <= 35:
+        wind_score = 3
+    elif average_wind <= 20:
+        wind_score = 2
+    else:
+        wind_score = 1
+
+    # --------------------------------------------------------
+    # Rain score
+    # --------------------------------------------------------
+
+    if rain_inches <= 0:
+        rain_score = 5
+    elif rain_inches < 0.1:
+        rain_score = 4
+    elif rain_inches < 0.25:
+        rain_score = 3
+    elif rain_inches < 0.5:
+        rain_score = 2
+    else:
+        rain_score = 0
+
+    # --------------------------------------------------------
+    # Snowmaking score
+    # --------------------------------------------------------
+
+    if snowmaking_favorable_hours >= 36:
+        snowmaking_score = 5
+    elif snowmaking_favorable_hours >= 24:
+        snowmaking_score = 4
+    elif snowmaking_favorable_hours >= 12:
+        snowmaking_score = 3
+    elif snowmaking_favorable_hours >= 6:
+        snowmaking_score = 2
+    elif snowmaking_favorable_hours > 0:
+        snowmaking_score = 1
+    else:
+        snowmaking_score = 0
+
+    # --------------------------------------------------------
+    # Weighted overall rating
+    # --------------------------------------------------------
+
+    weighted_score = (
+        snow_score * 0.35
+        + temp_score * 0.25
+        + wind_score * 0.15
+        + rain_score * 0.10
+        + snowmaking_score * 0.15
+    )
+
+    stars = max(1, min(5, round(weighted_score)))
+
+    return {
+        "stars": stars,
+        "weighted_score": weighted_score,
+        "snow_score": snow_score,
+        "temp_score": temp_score,
+        "wind_score": wind_score,
+        "rain_score": rain_score,
+        "snowmaking_score": snowmaking_score,
+    }
+
+
+# ============================================================
+# FETCH WEATHER FORECAST
 # ============================================================
 
 def get_forecast(location_name, location):
-    print(f"Fetching {location_name} forecast...")
+    """Fetch and analyze forecast for a specific location."""
 
-    url = "https://api.open-meteo.com/v1/forecast"
+    print(f"Checking Hunter Mountain {location_name} forecast...")
 
     params = {
         "latitude": location["latitude"],
@@ -53,6 +397,7 @@ def get_forecast(location_name, location):
         "elevation": location["elevation_m"],
         "hourly": (
             "snowfall,rain,temperature_2m,"
+            "relative_humidity_2m,"
             "wind_speed_10m,wind_gusts_10m"
         ),
         "forecast_days": 4,
@@ -62,233 +407,313 @@ def get_forecast(location_name, location):
         "precipitation_unit": "inch",
     }
 
-    response = requests.get(url, params=params, timeout=30)
+    response = requests.get(
+        OPEN_METEO_URL,
+        params=params,
+        timeout=30,
+    )
+
     response.raise_for_status()
 
-    return response.json()
+    data = response.json()
 
-
-def analyze_forecast(location_name, location, data):
     hourly = data["hourly"]
+
+    times = hourly["time"]
+    snowfall_values = hourly["snowfall"]
+    rain_values = hourly["rain"]
+    temperatures = hourly["temperature_2m"]
+    humidity_values = hourly["relative_humidity_2m"]
+    wind_values = hourly["wind_speed_10m"]
+    gust_values = hourly["wind_gusts_10m"]
+
+    # --------------------------------------------------------
+    # Determine the snowfall units returned by the API
+    # --------------------------------------------------------
+
+    snowfall_unit = (
+        data.get("hourly_units", {})
+        .get("snowfall", "cm")
+    )
+
+    print(f"Snowfall API unit: {snowfall_unit}")
+
+    # --------------------------------------------------------
+    # Build hourly forecast data
+    # --------------------------------------------------------
 
     now = datetime.now(TIMEZONE)
     end_time = now + timedelta(hours=FORECAST_HOURS)
 
-    times = hourly["time"]
-    snowfall = hourly["snowfall"]
-    rain = hourly["rain"]
-    temps = hourly["temperature_2m"]
-    winds = hourly["wind_speed_10m"]
-    gusts = hourly["wind_gusts_10m"]
-
-    snow_hours = []
     forecast_hours = []
 
     for i, time_string in enumerate(times):
+
         forecast_time = datetime.fromisoformat(time_string)
 
-        # Open-Meteo returns local time when timezone is specified.
+        # Open-Meteo returns local timestamps when timezone
+        # is specified. Attach the local timezone.
         if forecast_time.tzinfo is None:
             forecast_time = forecast_time.replace(
                 tzinfo=TIMEZONE
             )
 
         if now <= forecast_time < end_time:
-            hour = {
+
+            forecast_hours.append({
                 "time": forecast_time,
-                "snow": snowfall[i] or 0,
-                "rain": rain[i] or 0,
-                "temp": temps[i],
-                "wind": winds[i] or 0,
-                "gust": gusts[i] or 0,
-            }
+                "snow": snowfall_values[i],
+                "rain": rain_values[i],
+                "temperature": temperatures[i],
+                "humidity": humidity_values[i],
+                "wind": wind_values[i],
+                "gust": gust_values[i],
+            })
 
-            forecast_hours.append(hour)
-
-            if hour["snow"] > 0:
-                snow_hours.append(hour)
-
-# API is configured for inches, so snowfall is already in inches.
-snow_inches = sum(h["snow"] for h in forecast_hours)
-
-    rain_inches = sum(h["rain"] for h in forecast_hours)
-
-    avg_temp = (
-        sum(h["temp"] for h in snow_hours) / len(snow_hours)
-        if snow_hours
-        else (
-            sum(h["temp"] for h in forecast_hours)
-            / len(forecast_hours)
-            if forecast_hours else 0
-        )
-    )
-
-    avg_wind = (
-        sum(h["wind"] for h in forecast_hours)
-        / len(forecast_hours)
-        if forecast_hours else 0
-    )
-
-    max_gust = (
-        max((h["gust"] for h in forecast_hours), default=0)
-    )
-
-    max_wind = (
-        max((h["wind"] for h in forecast_hours), default=0)
-    )
-
-    quality = calculate_ski_quality(
-        snow_inches,
-        avg_temp,
-        avg_wind,
-        max_gust,
-        rain_inches,
-    )
-
-    return {
-        "name": location_name,
-        "elevation_ft": location["elevation_ft"],
-        "snow_inches": snow_inches,
-        "rain_inches": rain_inches,
-        "avg_snow_temp": avg_temp,
-        "avg_wind": avg_wind,
-        "max_wind": max_wind,
-        "max_gust": max_gust,
-        "quality": quality,
-        "snow_hours": len(snow_hours),
-    }
-
-
-# ============================================================
-# SKI QUALITY MODEL
-# ============================================================
-
-def calculate_ski_quality(
-    snow_inches,
-    temperature,
-    avg_wind,
-    max_gust,
-    rain_inches,
-):
-    # Snowfall component: 0-5
-    if snow_inches < 0.1:
-        snow_score = 0
-    elif snow_inches < 1:
-        snow_score = 1
-    elif snow_inches < 3:
-        snow_score = 2
-    elif snow_inches < 6:
-        snow_score = 3
-    elif snow_inches < 10:
-        snow_score = 4
-    else:
-        snow_score = 5
-
-    # Snow temperature component: 1-5
-    # Colder temperatures help preserve dry/light snow.
-    if 15 <= temperature <= 28:
-        temp_score = 5
-    elif 10 <= temperature <= 32:
-        temp_score = 4
-    elif 0 <= temperature <= 35:
-        temp_score = 3
-    elif temperature < 0:
-        temp_score = 2
-    else:
-        temp_score = 1
-
-    # Wind component: 1-5
-    if avg_wind <= 8:
-        wind_score = 5
-    elif avg_wind <= 15:
-        wind_score = 4
-    elif avg_wind <= 25:
-        wind_score = 3
-    elif avg_wind <= 35:
-        wind_score = 2
-    else:
-        wind_score = 1
-
-    # Rain component: 1-5
-    if rain_inches <= 0.01:
-        rain_score = 5
-    elif rain_inches <= 0.05:
-        rain_score = 4
-    elif rain_inches <= 0.20:
-        rain_score = 3
-    elif rain_inches <= 0.50:
-        rain_score = 2
-    else:
-        rain_score = 1
-
-    # Weighted overall score, converted to a 1-5 rating.
-    weighted = (
-        snow_score * 0.40
-        + temp_score * 0.30
-        + wind_score * 0.20
-        + rain_score * 0.10
-    )
-
-    if snow_inches < 0.1:
-    stars = 1
-    else:
-    stars = max(1, min(5, round(weighted)))
-
-    # Powder potential is a separate indicator.
-    powder = (
-        snow_inches >= 1.0
-        and temperature <= 25
-        and avg_wind <= 15
-        and rain_inches < 0.05
-    )
-
-    if stars == 5:
-        description = "Excellent"
-    elif stars == 4:
-        description = "Very Good"
-    elif stars == 3:
-        description = "Good"
-    elif stars == 2:
-        description = "Fair"
-    else:
-        description = "Poor"
-
-    return {
-        "stars": stars,
-        "description": description,
-        "powder": powder,
-        "snow_score": snow_score,
-        "temp_score": temp_score,
-        "wind_score": wind_score,
-        "rain_score": rain_score,
-    }
-
-
-def stars_text(stars):
-    return "★" * stars + "☆" * (5 - stars)
-
-
-# ============================================================
-# TELEGRAM
-# ============================================================
-
-def send_telegram(message):
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+    if not forecast_hours:
         raise RuntimeError(
-            "Telegram environment variables are missing."
+            f"No forecast hours available for {location_name}"
         )
 
-    url = (
-        f"https://api.telegram.org/bot"
-        f"{TELEGRAM_TOKEN}/sendMessage"
+    # --------------------------------------------------------
+    # SNOWFALL UNIT IMPROVEMENT
+    #
+    # Detect whether the API returns snowfall in inches
+    # or centimeters. Convert to inches only when needed.
+    # --------------------------------------------------------
+
+    snowfall_total = sum(
+        hour["snow"] for hour in forecast_hours
     )
+
+    if "inch" in snowfall_unit.lower():
+        snowfall_inches = snowfall_total
+    else:
+        snowfall_inches = snowfall_total / 2.54
+
+    # --------------------------------------------------------
+    # Rain
+    # --------------------------------------------------------
+
+    rain_inches = sum(
+        hour["rain"] for hour in forecast_hours
+    )
+
+    # --------------------------------------------------------
+    # Temperature, wind, and gust analysis
+    # --------------------------------------------------------
+
+    average_temp = sum(
+        hour["temperature"]
+        for hour in forecast_hours
+    ) / len(forecast_hours)
+
+    average_wind = sum(
+        hour["wind"]
+        for hour in forecast_hours
+    ) / len(forecast_hours)
+
+    max_gust = max(
+        hour["gust"]
+        for hour in forecast_hours
+    )
+
+    average_humidity = sum(
+        hour["humidity"]
+        for hour in forecast_hours
+    ) / len(forecast_hours)
+
+    # Temperature during snowfall
+    snow_hours = [
+        hour
+        for hour in forecast_hours
+        if hour["snow"] > 0
+    ]
+
+    if snow_hours:
+        average_temp_during_snow = sum(
+            hour["temperature"]
+            for hour in snow_hours
+        ) / len(snow_hours)
+    else:
+        average_temp_during_snow = None
+
+    # --------------------------------------------------------
+    # Snowmaking analysis
+    # --------------------------------------------------------
+
+    snowmaking = analyze_snowmaking(
+        forecast_hours
+    )
+
+    # --------------------------------------------------------
+    # Ski quality
+    # --------------------------------------------------------
+
+    ski_quality = calculate_ski_quality(
+        snowfall_inches=snowfall_inches,
+        average_temp=average_temp,
+        average_wind=average_wind,
+        max_gust=max_gust,
+        rain_inches=rain_inches,
+        snowmaking_favorable_hours=(
+            snowmaking["favorable_hours"]
+        ),
+    )
+
+    # --------------------------------------------------------
+    # Powder potential
+    # --------------------------------------------------------
+
+    powder_potential = (
+        snowfall_inches >= 6
+        and average_temp_during_snow is not None
+        and average_temp_during_snow <= 28
+    )
+
+    # --------------------------------------------------------
+    # Return forecast results
+    # --------------------------------------------------------
+
+    return {
+        "location": location_name,
+        "elevation_ft": location["elevation_ft"],
+        "snowfall_inches": snowfall_inches,
+        "rain_inches": rain_inches,
+        "average_temp": average_temp,
+        "average_temp_during_snow": (
+            average_temp_during_snow
+        ),
+        "average_humidity": average_humidity,
+        "average_wind": average_wind,
+        "max_gust": max_gust,
+        "snowmaking": snowmaking,
+        "ski_quality": ski_quality,
+        "powder_potential": powder_potential,
+        "forecast_hours": forecast_hours,
+        "snowfall_unit_original": snowfall_unit,
+    }
+
+
+# ============================================================
+# FORMAT TELEGRAM REPORT
+# ============================================================
+
+def format_location_report(forecast):
+    """Format forecast for Telegram."""
+
+    snowmaking = forecast["snowmaking"]
+    ski_quality = forecast["ski_quality"]
+
+    stars = "⭐" * ski_quality["stars"]
+
+    powder_text = (
+        "❄️ POWDER POTENTIAL"
+        if forecast["powder_potential"]
+        else "—"
+    )
+
+    average_wet_bulb = snowmaking["average_wet_bulb"]
+
+    wet_bulb_text = (
+        f"{average_wet_bulb:.1f}°F"
+        if average_wet_bulb is not None
+        else "N/A"
+    )
+
+    temp_during_snow = (
+        f"{forecast['average_temp_during_snow']:.1f}°F"
+        if forecast["average_temp_during_snow"] is not None
+        else "N/A"
+    )
+
+    return (
+        f"📍 <b>{forecast['location']}</b> "
+        f"({forecast['elevation_ft']:,} ft)\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"❄️ Snowfall next 72h: "
+        f"<b>{forecast['snowfall_inches']:.1f}\"</b>\n"
+        f"🌧️ Rain: {forecast['rain_inches']:.2f}\"\n"
+        f"🌡️ Average temperature: "
+        f"{forecast['average_temp']:.1f}°F\n"
+        f"🌡️ Temp during snow: {temp_during_snow}\n"
+        f"💨 Average wind: "
+        f"{forecast['average_wind']:.1f} mph\n"
+        f"💨 Maximum gust: "
+        f"{forecast['max_gust']:.1f} mph\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🎿 Ski quality: <b>{stars}</b>\n"
+        f"{powder_text}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🧊 <b>Snowmaking Potential</b>\n"
+        f"Average wet-bulb: {wet_bulb_text}\n"
+        f"Favorable hours: "
+        f"{snowmaking['favorable_hours']}h\n"
+        f"Ideal hours: "
+        f"{snowmaking['ideal_hours']}h\n"
+        f"Marginal hours: "
+        f"{snowmaking['marginal_hours']}h\n"
+        f"Longest favorable window: "
+        f"{snowmaking['longest_window']}h"
+    )
+
+
+def format_telegram_message(forecasts, alert_type):
+    """Create the complete Telegram message."""
+
+    now = datetime.now(TIMEZONE).strftime(
+        "%b %d, %I:%M %p"
+    )
+
+    message = (
+        f"🏔️ <b>HUNTER MOUNTAIN SNOW ALERT</b>\n"
+        f"{alert_type}\n"
+        f"🕒 Updated: {now}\n\n"
+    )
+
+    for forecast in forecasts:
+        message += (
+            format_location_report(forecast)
+            + "\n\n"
+        )
+
+    message += (
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📊 Forecast-based estimates from Open-Meteo.\n"
+        "Snowmaking potential does not confirm active "
+        "snowmaking or trail openings."
+    )
+
+    return message
+
+
+# ============================================================
+# SEND TELEGRAM MESSAGE
+# ============================================================
+
+def send_telegram_message(message):
+    """Send a Telegram message to the configured chat."""
+
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        raise RuntimeError(
+            "Telegram credentials are missing. "
+            "Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
+        )
+
+    telegram_url = (
+        f"https://api.telegram.org/"
+        f"bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    )
+
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "HTML",
+    }
 
     response = requests.post(
-        url,
-        data={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
-        },
+        telegram_url,
+        json=payload,
         timeout=30,
     )
 
@@ -305,157 +730,56 @@ def send_telegram(message):
 
 
 # ============================================================
-# MESSAGE FORMATTING
+# ALERT LOGIC
 # ============================================================
 
-def format_location_report(report):
-    q = report["quality"]
+def should_send_alert(forecast, location_state):
+    """
+    Determine whether snowfall alert should be sent.
 
-    powder_text = (
-        "❄️ Powder potential: YES"
-        if q["powder"]
-        else "Powder potential: Low / unlikely"
+    First alert:
+        Forecast snowfall reaches threshold.
+
+    Update alert:
+        Forecast increases by REPEAT_ALERT_INCREMENT
+        compared with the last notification.
+
+    Reset:
+        Forecast drops below threshold.
+    """
+
+    snow_inches = forecast["snowfall_inches"]
+
+    if snow_inches < SNOW_ALERT_THRESHOLD_IN:
+
+        location_state["active_alert"] = False
+        location_state["last_alert_inches"] = 0.0
+
+        return False
+
+    # First alert
+    if not location_state["active_alert"]:
+
+        location_state["active_alert"] = True
+        location_state["last_alert_inches"] = snow_inches
+
+        return True
+
+    # Additional snowfall forecast
+    last_alert_inches = (
+        location_state.get("last_alert_inches", 0.0)
     )
 
-    return (
-        f"📍 {report['name']} "
-        f"({report['elevation_ft']:,} ft)\n"
-        f"❄️ New snowfall next 72h: "
-        f"{report['snow_inches']:.2f} in\n"
-        f"🌧 Rain: {report['rain_inches']:.2f} in\n"
-        f"🌡 Temp during snow: "
-        f"{report['avg_snow_temp']:.1f}°F\n"
-        f"💨 Avg wind: {report['avg_wind']:.1f} mph\n"
-        f"💨 Max gust: {report['max_gust']:.1f} mph\n"
-        f"🎿 Ski quality: "
-        f"{stars_text(q['stars'])} "
-        f"({q['description']})\n"
-        f"{powder_text}"
-    )
+    if (
+        snow_inches
+        >= last_alert_inches + REPEAT_ALERT_INCREMENT
+    ):
 
+        location_state["last_alert_inches"] = snow_inches
 
-def format_full_report(reports):
-    now = datetime.now(TIMEZONE).strftime(
-        "%a %b %d, %I:%M %p"
-    )
+        return True
 
-    message = (
-        f"🏔 HUNTER MOUNTAIN SNOW REPORT\n"
-        f"Forecast updated: {now}\n"
-        f"Window: Next {FORECAST_HOURS} hours\n\n"
-    )
-
-    for report in reports:
-        message += (
-            format_location_report(report)
-            + "\n\n"
-        )
-
-    # Quick comparison
-    base = next(r for r in reports if r["name"] == "Base")
-    summit = next(
-        r for r in reports if r["name"] == "Summit"
-    )
-
-    message += (
-        "📊 ELEVATION COMPARISON\n"
-        f"Base snowfall: {base['snow_inches']:.2f} in\n"
-        f"Summit snowfall: {summit['snow_inches']:.2f} in\n"
-        f"Summit advantage: "
-        f"{summit['snow_inches'] - base['snow_inches']:+.2f} in\n"
-    )
-
-    best = max(reports, key=lambda r: r["quality"]["stars"])
-
-    message += (
-        f"\n🏆 Best forecast quality: {best['name']}"
-    )
-
-    return message
-
-
-# ============================================================
-# ALERT STATE
-# ============================================================
-
-def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {
-            "locations": {
-                "Base": {
-                    "active_alert": False,
-                    "last_alert_inches": 0,
-                },
-                "Summit": {
-                    "active_alert": False,
-                    "last_alert_inches": 0,
-                },
-            }
-        }
-
-    with open(STATE_FILE, "r") as file:
-        state = json.load(file)
-
-    # Migrate older state files.
-    if "locations" not in state:
-        state = {
-            "locations": {
-                "Base": {
-                    "active_alert": False,
-                    "last_alert_inches": 0,
-                },
-                "Summit": {
-                    "active_alert": False,
-                    "last_alert_inches": 0,
-                },
-            }
-        }
-
-    for name in LOCATIONS:
-        state["locations"].setdefault(
-            name,
-            {
-                "active_alert": False,
-                "last_alert_inches": 0,
-            },
-        )
-
-    return state
-
-
-def save_state(state):
-    with open(STATE_FILE, "w") as file:
-        json.dump(state, file, indent=2)
-
-
-def check_snow_alerts(reports, state):
-    alerts = []
-
-    for report in reports:
-        name = report["name"]
-        snow = report["snow_inches"]
-
-        location_state = state["locations"][name]
-
-        if snow < SNOW_ALERT_THRESHOLD_IN:
-            location_state["active_alert"] = False
-            location_state["last_alert_inches"] = 0
-            continue
-
-        previous = location_state["last_alert_inches"]
-
-        should_alert = (
-            not location_state["active_alert"]
-            or snow >= previous + SNOW_UPDATE_THRESHOLD_IN
-        )
-
-        if should_alert:
-            alerts.append(report)
-
-            location_state["active_alert"] = True
-            location_state["last_alert_inches"] = snow
-
-    return alerts
+    return False
 
 
 # ============================================================
@@ -463,74 +787,119 @@ def check_snow_alerts(reports, state):
 # ============================================================
 
 def main():
-    print("Checking Hunter Mountain forecasts...")
 
-    reports = []
-
-    for name, location in LOCATIONS.items():
-        data = get_forecast(name, location)
-
-        report = analyze_forecast(
-            name,
-            location,
-            data,
-        )
-
-        reports.append(report)
-
-        print(
-            f"{name}: {report['snow_inches']:.2f} in "
-            f"forecast snowfall | "
-            f"quality {report['quality']['stars']}/5"
-        )
-
-    # Print the full report to GitHub Actions logs.
-    full_report = format_full_report(reports)
-
-    print("\n" + full_report)
+    print("========================================")
+    print("Hunter Mountain Snow Alert Agent")
+    print("========================================")
 
     state = load_state()
 
-    # TEST_MODE can be temporarily enabled as a GitHub secret.
-    test_mode = (
-        os.getenv("TEST_MODE", "").lower() == "true"
-    )
+    forecasts = []
 
-    alerts = check_snow_alerts(reports, state)
+    # --------------------------------------------------------
+    # Get forecasts for Base and Summit
+    # --------------------------------------------------------
 
-    if test_mode:
-        send_telegram(
-            "🧪 TEST MODE — Hunter Snow Alert\n\n"
-            + full_report
+    for location_name, location in LOCATIONS.items():
+
+        forecast = get_forecast(
+            location_name,
+            location,
         )
 
-    elif alerts:
-        message = (
-            "🚨 HUNTER MOUNTAIN SNOW ALERT 🚨\n\n"
+        forecasts.append(forecast)
+
+        print(
+            f"{location_name}: "
+            f"{forecast['snowfall_inches']:.2f} "
+            f"inches of forecast snow"
         )
 
-        for report in alerts:
-            message += (
-                format_location_report(report)
-                + "\n\n"
+    # --------------------------------------------------------
+    # TEST MODE
+    # --------------------------------------------------------
+
+    if TEST_MODE:
+
+        print("TEST MODE enabled.")
+
+        message = format_telegram_message(
+            forecasts,
+            "🧪 TEST REPORT",
+        )
+
+        send_telegram_message(message)
+
+        save_state(state)
+
+        print("Test report sent.")
+
+        return
+
+    # --------------------------------------------------------
+    # Check alerts for each location
+    # --------------------------------------------------------
+
+    alert_locations = []
+
+    for forecast in forecasts:
+
+        location_name = forecast["location"]
+
+        location_state = (
+            state["locations"][location_name]
+        )
+
+        if should_send_alert(
+            forecast,
+            location_state,
+        ):
+
+            alert_locations.append(location_name)
+
+    # --------------------------------------------------------
+    # Send alert if needed
+    # --------------------------------------------------------
+
+    if alert_locations:
+
+        alert_type = (
+            "🌨️ New snowfall forecast!"
+            if any(
+                not state["locations"][name][
+                    "active_alert"
+                ]
+                for name in alert_locations
             )
-
-        message += (
-            "\nFull base/summit comparison:\n\n"
-            + full_report
+            else "📈 Snowfall forecast updated!"
         )
 
-        send_telegram(message)
+        message = format_telegram_message(
+            forecasts,
+            alert_type,
+        )
+
+        send_telegram_message(message)
+
+        print(
+            "Alert sent for: "
+            + ", ".join(alert_locations)
+        )
 
     else:
+
         print(
-            "No new snowfall alerts. "
-            "Forecast checked successfully."
+            "No new snowfall alert required."
         )
+
+    # --------------------------------------------------------
+    # Save updated state
+    # --------------------------------------------------------
 
     save_state(state)
 
-    print("Forecast check complete.")
+    print("State saved.")
+    print("Agent finished successfully.")
 
 
 if __name__ == "__main__":
