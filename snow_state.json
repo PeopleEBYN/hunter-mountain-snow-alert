@@ -2,7 +2,7 @@
     "locations": {
         "Base": {
             "active_alert": false,
-            "last_alert_inches": 0
+            "last_alert_inches": 0.0
         },
         "Summit": {
             "active_alert": false,
