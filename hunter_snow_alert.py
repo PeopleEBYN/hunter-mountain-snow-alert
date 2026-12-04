@@ -3,6 +3,7 @@ import os
 import json
 import math
 import requests
+import time
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -407,15 +408,59 @@ def get_forecast(location_name, location):
         "precipitation_unit": "inch",
     }
 
-    response = requests.get(
-        OPEN_METEO_URL,
-        params=params,
-        timeout=30,
-    )
 
-    response.raise_for_status()
+    # Retry Open-Meteo requests if the connection times out
+    max_attempts = 3
+    data = None
 
-    data = response.json()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            print(
+                f"Connecting to Open-Meteo "
+                f"(attempt {attempt}/{max_attempts})..."
+            )
+
+            response = requests.get(
+                OPEN_METEO_URL,
+                params=params,
+                timeout=(15, 60),
+            )
+
+            # Retry temporary server errors
+            if response.status_code in (429, 500, 502, 503, 504):
+                if attempt < max_attempts:
+                    print(
+                        f"Open-Meteo returned "
+                        f"{response.status_code}. Retrying..."
+                    )
+                    time.sleep(5 * attempt)
+                    continue
+
+            response.raise_for_status()
+            data = response.json()
+
+            print("Open-Meteo forecast retrieved successfully.")
+            break
+
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+        ) as error:
+
+            if attempt == max_attempts:
+                raise RuntimeError(
+                    f"Could not retrieve the {location_name} "
+                    f"forecast after {max_attempts} attempts: {error}"
+                ) from error
+
+            wait_seconds = 5 * attempt
+
+            print(
+                f"Connection failed: {error}. "
+                f"Retrying in {wait_seconds} seconds..."
+            )
+
+            time.sleep(wait_seconds)
 
     hourly = data["hourly"]
 
