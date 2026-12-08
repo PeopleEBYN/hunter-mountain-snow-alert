@@ -5,8 +5,8 @@
             "last_alert_inches": 0.0
         },
         "Summit": {
-            "active_alert": false,
-            "last_alert_inches": 0.0
+            "active_alert": true,
+            "last_alert_inches": 0.801
         }
     }
 }
