@@ -1,12 +1,12 @@
 {
     "locations": {
         "Base": {
-            "active_alert": false,
-            "last_alert_inches": 0.0
+            "active_alert": true,
+            "last_alert_inches": 0.964
         },
         "Summit": {
-            "active_alert": false,
-            "last_alert_inches": 0.0
+            "active_alert": true,
+            "last_alert_inches": 1.046
         }
     }
 }
