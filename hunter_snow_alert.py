@@ -6,6 +6,7 @@ import requests
 import time
 import re
 import html
+from html.parser import HTMLParser
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -644,114 +645,65 @@ def get_forecast(location_name, location):
 
 
 # ============================================================
-# OFFICIAL HUNTER MOUNTAIN SNOW REPORT
+# HUNTER RESORT-REPORTED SNOW REPORT (THIRD-PARTY AGGREGATOR)
+# Powchasers republishes resort-reported 24-hour snowfall and base
+# depth, with a report time. This is not a direct Hunter API feed.
 # ============================================================
 
-HUNTER_SNOW_REPORT_URL = (
-    "https://www.huntermtn.com/the-mountain/"
-    "mountain-conditions/snow-and-weather-report.aspx"
-)
+HUNTER_SNOW_REPORT_URL = "https://powchasers.com/snow-reports/new-york"
+HUNTER_SNOW_REPORT_SOURCE_URL = "https://powchasers.com/hunter-mountain"
 
 
-def _find_numeric_value_by_keys(value, wanted_keys):
-    """Search nested page data for a numeric value under known field names."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-            if normalized in wanted_keys and item not in (None, ""):
-                try:
-                    return float(str(item).replace(",", "").replace('"', "").strip())
-                except (TypeError, ValueError):
-                    pass
-        for item in value.values():
-            found = _find_numeric_value_by_keys(item, wanted_keys)
-            if found is not None:
-                return found
-    elif isinstance(value, list):
-        for item in value:
-            found = _find_numeric_value_by_keys(item, wanted_keys)
-            if found is not None:
-                return found
-    return None
+class _SnowReportTableParser(HTMLParser):
+    """Collect HTML table rows/cells using only Python's standard library."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = []
+        self.current_row = None
+        self.current_cell = None
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag == "tr":
+            self.current_row = []
+        elif tag in ("td", "th") and self.current_row is not None:
+            self.current_cell = []
+
+    def handle_data(self, data):
+        if self.current_cell is not None:
+            self.current_cell.append(data)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("td", "th") and self.current_cell is not None:
+            cell_text = " ".join(" ".join(self.current_cell).split())
+            self.current_row.append(cell_text)
+            self.current_cell = None
+        elif tag == "tr" and self.current_row is not None:
+            if self.current_row:
+                self.rows.append(self.current_row)
+            self.current_row = None
+            self.current_cell = None
 
 
-def _extract_hunter_report_from_html(page_html):
-    """Extract resort values from page text or embedded structured data."""
-    decoded = html.unescape(page_html)
-    report = {
-        "base_depth_inches": None,
-        "snowfall_24h_inches": None,
-        "current_temperature_f": None,
-        "weather_description": None,
-        "report_updated": None,
-    }
-
-    # First inspect JSON objects embedded in the page's scripts or data blobs.
-    # The public page may hydrate its report widget from structured page data.
-    for match in re.finditer(r"\{.{0,20000}?\}", decoded, flags=re.DOTALL):
-        candidate = match.group(0)
-        if not any(term in candidate.lower() for term in ("snow", "base", "depth")):
-            continue
-        try:
-            data = json.loads(candidate)
-        except (json.JSONDecodeError, ValueError):
-            continue
-        if report["base_depth_inches"] is None:
-            report["base_depth_inches"] = _find_numeric_value_by_keys(
-                data, {"basedepth", "snowdepth", "base_depth_inches", "basedepthinches"}
-            )
-        if report["snowfall_24h_inches"] is None:
-            report["snowfall_24h_inches"] = _find_numeric_value_by_keys(
-                data, {"24hoursnowfall", "snowfall24h", "snowfall24hour", "24hoursnowfallinches"}
-            )
-
-    # Also inspect readable page text. Match a value near the relevant label;
-    # never infer a value from a forecast or from unrelated page numbers.
-    visible_text = re.sub(r"<script\b[^>]*>.*?</script>", " ", decoded, flags=re.IGNORECASE | re.DOTALL)
-    visible_text = re.sub(r"<style\b[^>]*>.*?</style>", " ", visible_text, flags=re.IGNORECASE | re.DOTALL)
-    visible_text = re.sub(r"<[^>]+>", " ", visible_text)
-    visible_text = re.sub(r"\s+", " ", visible_text)
-
-    number = r"([0-9]+(?:\.[0-9]+)?)\s*(?:inches|inch|in\.?|\")?"
-    if report["base_depth_inches"] is None:
-        patterns = [
-            rf"(?:base\s*(?:depth|snow\s*depth)|snow\s*depth)\s*[:\-]?\s*{number}",
-            rf"{number}\s*(?:of\s*)?(?:base\s*)?depth",
-        ]
-        for pattern in patterns:
-            found = re.search(pattern, visible_text, flags=re.IGNORECASE)
-            if found:
-                report["base_depth_inches"] = float(found.group(1))
-                break
-
-    if report["snowfall_24h_inches"] is None:
-        patterns = [
-            rf"(?:24\s*[- ]?hour|last\s*24\s*hours?)\s*(?:snowfall|snow)\s*[:\-]?\s*{number}",
-            rf"(?:snowfall|snow)\s*(?:in\s*)?(?:last\s*)?24\s*[- ]?hours?\s*[:\-]?\s*{number}",
-        ]
-        for pattern in patterns:
-            found = re.search(pattern, visible_text, flags=re.IGNORECASE)
-            if found:
-                report["snowfall_24h_inches"] = float(found.group(1))
-                break
-
-    # Report timestamp is optional and only included if an explicit label exists.
-    updated = re.search(
-        r"(?:last\s*updated|report\s*updated|updated)\s*[:\-]?\s*([^|]{3,60})",
-        visible_text,
-        flags=re.IGNORECASE,
-    )
-    if updated:
-        report["report_updated"] = updated.group(1).strip()
-
-    if report["base_depth_inches"] is None and report["snowfall_24h_inches"] is None:
+def _parse_report_inches(cell_text):
+    """Return a reported inch value, or None for a missing/dash value."""
+    text = html.unescape(cell_text or "").strip()
+    if not text or text in {"—", "–", "-", "N/A", "No report yet"}:
         return None
-    return report
+    match = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:inches|inch|in\.?|\")?", text, re.I)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
 
 
 def get_hunter_official_snow_report():
-    """Read Hunter's public snow-report webpage, not the retired/unavailable API."""
-    print("Retrieving official Hunter Mountain snow report from its public webpage...")
+    """Get Hunter's resort-reported snow totals from Powchasers' NY report."""
+    print("Retrieving Hunter resort-reported snow data from Powchasers...")
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -770,74 +722,97 @@ def get_hunter_official_snow_report():
                 timeout=(15, 45),
             )
             print(
-                "Hunter webpage response: "
+                "Powchasers response: "
                 f"HTTP {response.status_code}; "
                 f"Content-Type={response.headers.get('Content-Type', 'unknown')}; "
                 f"Body length={len(response.text)} characters."
             )
             response.raise_for_status()
-            report = _extract_hunter_report_from_html(response.text)
-            if report is None:
+
+            parser = _SnowReportTableParser()
+            parser.feed(response.text)
+
+            hunter_row = None
+            for row in parser.rows:
+                if row and "hunter mountain" in row[0].lower():
+                    hunter_row = row
+                    break
+
+            if hunter_row is None:
+                print("Powchasers page loaded, but no Hunter Mountain row was found.")
+                return None
+
+            # Expected columns: Resort | Official 24h | Base | 7-day forecast.
+            # A dash or 'No report yet' is unknown, never treated as zero.
+            snowfall_24h = _parse_report_inches(hunter_row[1]) if len(hunter_row) > 1 else None
+            base_depth = _parse_report_inches(hunter_row[2]) if len(hunter_row) > 2 else None
+
+            time_match = re.search(
+                r"\b(\d{1,2}:\d{2}\s*(?:AM|PM)(?:\s*[A-Z]{2,4})?)\b",
+                " ".join(hunter_row),
+                re.I,
+            )
+            report_time = time_match.group(1) if time_match else None
+
+            if snowfall_24h is None and base_depth is None:
                 print(
-                    "Hunter webpage loaded, but the official Base Depth and "
-                    "24-hour snowfall values were not present in the returned HTML. "
-                    "The page may load these values dynamically in the browser."
+                    "Hunter row was found, but the report has no fresh "
+                    "24-hour snowfall or base-depth values."
                 )
                 return None
 
+            report = {
+                "base_depth_inches": base_depth,
+                "snowfall_24h_inches": snowfall_24h,
+                "current_temperature_f": None,
+                "weather_description": None,
+                "report_updated": report_time,
+                "source_name": "Powchasers (resort-reported data)",
+                "source_url": HUNTER_SNOW_REPORT_SOURCE_URL,
+            }
             print(
-                "Official Hunter report values extracted: "
-                f"Base depth={report.get('base_depth_inches')}; "
-                f"24-hour snowfall={report.get('snowfall_24h_inches')}."
+                "Hunter resort report found: "
+                f"24-hour snowfall={snowfall_24h}; base depth={base_depth}; "
+                f"report time={report_time or 'not provided'}."
             )
             return report
 
         except requests.exceptions.Timeout as error:
             if attempt < 3:
                 wait_seconds = 5 * attempt
-                print(f"Hunter webpage timed out: {error}; retrying in {wait_seconds}s...")
+                print(f"Powchasers request timed out: {error}; retrying in {wait_seconds}s...")
                 time.sleep(wait_seconds)
             else:
-                print(f"Could not retrieve Hunter's official webpage: {error}")
+                print(f"Could not retrieve Hunter resort report: {error}")
         except requests.exceptions.RequestException as error:
-            print(f"Could not retrieve Hunter's official webpage: {error}")
+            print(f"Could not retrieve Hunter resort report: {error}")
             break
+
     return None
 
 
 def format_official_snow_report(report):
-    """Format official resort-reported values without assuming they exist."""
+    """Format resort-reported values, clearly identifying the intermediary source."""
     if not report:
         return (
-            "🏔️ <b>OFFICIAL HUNTER SNOW REPORT</b>\n"
+            "🏔️ <b>HUNTER RESORT-REPORTED SNOW REPORT</b>\n"
             "Currently unavailable.\n\n"
         )
 
     base_depth = report.get("base_depth_inches")
     snowfall_24h = report.get("snowfall_24h_inches")
-    temperature = report.get("current_temperature_f")
-    weather = report.get("weather_description")
     report_updated = report.get("report_updated")
-
-    base_text = f'{base_depth:.1f}"' if base_depth is not None else "N/A"
-    snowfall_text = (
-        f'{snowfall_24h:.1f}"' if snowfall_24h is not None else "N/A"
-    )
+    base_text = f'{base_depth:.1f}"' if base_depth is not None else "Not reported"
+    snowfall_text = f'{snowfall_24h:.1f}"' if snowfall_24h is not None else "Not reported"
 
     lines = [
-        "🏔️ <b>OFFICIAL HUNTER SNOW REPORT</b>",
-        f"Resort base depth: <b>{base_text}</b>",
+        "🏔️ <b>HUNTER RESORT-REPORTED SNOW REPORT</b>",
         f"24-hour snowfall: <b>{snowfall_text}</b>",
+        f"Base depth: <b>{base_text}</b>",
     ]
-
-    if temperature is not None:
-        lines.append(f"Resort-reported temperature: {temperature:.1f}°F")
-    if weather:
-        lines.append(f"Current conditions: {weather}")
     if report_updated:
-        lines.append(f"Hunter report updated: {report_updated}")
-
-    lines.append("Source: Hunter Mountain official snow-report webpage")
+        lines.append(f"Report time: {report_updated}")
+    lines.append('Source: Powchasers, which republishes resort-reported figures.')
     return "\n".join(lines) + "\n\n"
 
 
