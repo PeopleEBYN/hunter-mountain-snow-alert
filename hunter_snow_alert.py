@@ -4,6 +4,8 @@ import json
 import math
 import requests
 import time
+import re
+import html
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -646,136 +648,160 @@ def get_forecast(location_name, location):
 # ============================================================
 
 HUNTER_SNOW_REPORT_URL = (
-    "https://www.huntermtn.com/api/"
-    "PageApi/GetWeatherDataForHeader"
+    "https://www.huntermtn.com/the-mountain/"
+    "mountain-conditions/snow-and-weather-report.aspx"
 )
 
 
-def get_hunter_official_snow_report():
-    """Retrieve Hunter's official snow report and log useful API diagnostics."""
-    print("Retrieving official Hunter Mountain snow report...")
+def _find_numeric_value_by_keys(value, wanted_keys):
+    """Search nested page data for a numeric value under known field names."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if normalized in wanted_keys and item not in (None, ""):
+                try:
+                    return float(str(item).replace(",", "").replace('"', "").strip())
+                except (TypeError, ValueError):
+                    pass
+        for item in value.values():
+            found = _find_numeric_value_by_keys(item, wanted_keys)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _find_numeric_value_by_keys(item, wanted_keys)
+            if found is not None:
+                return found
+    return None
 
+
+def _extract_hunter_report_from_html(page_html):
+    """Extract resort values from page text or embedded structured data."""
+    decoded = html.unescape(page_html)
+    report = {
+        "base_depth_inches": None,
+        "snowfall_24h_inches": None,
+        "current_temperature_f": None,
+        "weather_description": None,
+        "report_updated": None,
+    }
+
+    # First inspect JSON objects embedded in the page's scripts or data blobs.
+    # The public page may hydrate its report widget from structured page data.
+    for match in re.finditer(r"\{.{0,20000}?\}", decoded, flags=re.DOTALL):
+        candidate = match.group(0)
+        if not any(term in candidate.lower() for term in ("snow", "base", "depth")):
+            continue
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if report["base_depth_inches"] is None:
+            report["base_depth_inches"] = _find_numeric_value_by_keys(
+                data, {"basedepth", "snowdepth", "base_depth_inches", "basedepthinches"}
+            )
+        if report["snowfall_24h_inches"] is None:
+            report["snowfall_24h_inches"] = _find_numeric_value_by_keys(
+                data, {"24hoursnowfall", "snowfall24h", "snowfall24hour", "24hoursnowfallinches"}
+            )
+
+    # Also inspect readable page text. Match a value near the relevant label;
+    # never infer a value from a forecast or from unrelated page numbers.
+    visible_text = re.sub(r"<script\b[^>]*>.*?</script>", " ", decoded, flags=re.IGNORECASE | re.DOTALL)
+    visible_text = re.sub(r"<style\b[^>]*>.*?</style>", " ", visible_text, flags=re.IGNORECASE | re.DOTALL)
+    visible_text = re.sub(r"<[^>]+>", " ", visible_text)
+    visible_text = re.sub(r"\s+", " ", visible_text)
+
+    number = r"([0-9]+(?:\.[0-9]+)?)\s*(?:inches|inch|in\.?|\")?"
+    if report["base_depth_inches"] is None:
+        patterns = [
+            rf"(?:base\s*(?:depth|snow\s*depth)|snow\s*depth)\s*[:\-]?\s*{number}",
+            rf"{number}\s*(?:of\s*)?(?:base\s*)?depth",
+        ]
+        for pattern in patterns:
+            found = re.search(pattern, visible_text, flags=re.IGNORECASE)
+            if found:
+                report["base_depth_inches"] = float(found.group(1))
+                break
+
+    if report["snowfall_24h_inches"] is None:
+        patterns = [
+            rf"(?:24\s*[- ]?hour|last\s*24\s*hours?)\s*(?:snowfall|snow)\s*[:\-]?\s*{number}",
+            rf"(?:snowfall|snow)\s*(?:in\s*)?(?:last\s*)?24\s*[- ]?hours?\s*[:\-]?\s*{number}",
+        ]
+        for pattern in patterns:
+            found = re.search(pattern, visible_text, flags=re.IGNORECASE)
+            if found:
+                report["snowfall_24h_inches"] = float(found.group(1))
+                break
+
+    # Report timestamp is optional and only included if an explicit label exists.
+    updated = re.search(
+        r"(?:last\s*updated|report\s*updated|updated)\s*[:\-]?\s*([^|]{3,60})",
+        visible_text,
+        flags=re.IGNORECASE,
+    )
+    if updated:
+        report["report_updated"] = updated.group(1).strip()
+
+    if report["base_depth_inches"] is None and report["snowfall_24h_inches"] is None:
+        return None
+    return report
+
+
+def get_hunter_official_snow_report():
+    """Read Hunter's public snow-report webpage, not the retired/unavailable API."""
+    print("Retrieving official Hunter Mountain snow report from its public webpage...")
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.huntermtn.com/the-mountain/"
-        "mountain-conditions/snow-and-weather-report.aspx",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
     }
 
     for attempt in range(1, 4):
         try:
             response = requests.get(
                 HUNTER_SNOW_REPORT_URL,
-                params={"_": int(time.time() * 1000)},
                 headers=headers,
                 timeout=(15, 45),
             )
-
             print(
-                "Hunter API response: "
+                "Hunter webpage response: "
                 f"HTTP {response.status_code}; "
-                f"Content-Type={response.headers.get('Content-Type', 'not provided')}; "
+                f"Content-Type={response.headers.get('Content-Type', 'unknown')}; "
                 f"Body length={len(response.text)} characters."
             )
-            print(f"Hunter API final URL: {response.url}")
-            if response.history:
-                print("Hunter API redirect chain:")
-                for redirect in response.history:
-                    print(
-                        f"  HTTP {redirect.status_code}: "
-                        f"{redirect.url} -> "
-                        f"{redirect.headers.get('Location', '(no Location header)')}"
-                    )
-            else:
-                print("Hunter API redirect chain: none")
-
-            if response.status_code in (429, 500, 502, 503, 504):
-                if attempt < 3:
-                    wait_seconds = 5 * attempt
-                    print(
-                        f"Hunter API returned {response.status_code}; "
-                        f"retrying in {wait_seconds}s..."
-                    )
-                    time.sleep(wait_seconds)
-                    continue
-
             response.raise_for_status()
-
-            if not response.text.strip():
-                raise ValueError("Hunter API returned an empty response body.")
-
-            try:
-                data = response.json()
-            except ValueError as error:
-                preview = response.text[:350].replace("\n", " ").replace("\r", " ")
-                print(f"Hunter API response preview: {preview!r}")
-                raise ValueError(
-                    "Hunter API did not return JSON "
-                    f"(HTTP {response.status_code}, "
-                    f"Content-Type={response.headers.get('Content-Type', 'unknown')})."
-                ) from error
-
-            report = {
-                "base_depth_inches": None,
-                "snowfall_24h_inches": None,
-                "current_temperature_f": data.get("CurrentTempStandard"),
-                "weather_description": data.get("WeatherShortDescription"),
-            }
-
-            sections = data.get("SnowReportSections", [])
-            print(f"Hunter API returned {len(sections)} snow-report sections.")
-
-            for section in sections:
-                description = (
-                    section.get("Description", "")
-                    .replace("<br/>", " ")
-                    .replace("<br />", " ")
-                    .replace("<br>", " ")
-                    .lower()
+            report = _extract_hunter_report_from_html(response.text)
+            if report is None:
+                print(
+                    "Hunter webpage loaded, but the official Base Depth and "
+                    "24-hour snowfall values were not present in the returned HTML. "
+                    "The page may load these values dynamically in the browser."
                 )
-                inches = section.get("Depth", {}).get("Inches")
-                if inches is None:
-                    continue
-
-                try:
-                    inches = float(inches)
-                except (TypeError, ValueError):
-                    continue
-
-                if "base" in description:
-                    report["base_depth_inches"] = inches
-                elif "24 hour" in description:
-                    report["snowfall_24h_inches"] = inches
+                return None
 
             print(
-                "Official Hunter snow report retrieved: "
-                f"Base depth={report['base_depth_inches']}; "
-                f"24-hour snowfall={report['snowfall_24h_inches']}."
+                "Official Hunter report values extracted: "
+                f"Base depth={report.get('base_depth_inches')}; "
+                f"24-hour snowfall={report.get('snowfall_24h_inches')}."
             )
             return report
 
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-        ) as error:
+        except requests.exceptions.Timeout as error:
             if attempt < 3:
                 wait_seconds = 5 * attempt
-                print(
-                    f"Hunter API connection issue: {error}; "
-                    f"retrying in {wait_seconds}s..."
-                )
+                print(f"Hunter webpage timed out: {error}; retrying in {wait_seconds}s...")
                 time.sleep(wait_seconds)
             else:
-                print(f"Could not retrieve Hunter's official report: {error}")
-
-        except (requests.exceptions.RequestException, ValueError, TypeError) as error:
-            print(f"Could not retrieve Hunter's official report: {error}")
+                print(f"Could not retrieve Hunter's official webpage: {error}")
+        except requests.exceptions.RequestException as error:
+            print(f"Could not retrieve Hunter's official webpage: {error}")
             break
-
     return None
 
 
@@ -791,6 +817,7 @@ def format_official_snow_report(report):
     snowfall_24h = report.get("snowfall_24h_inches")
     temperature = report.get("current_temperature_f")
     weather = report.get("weather_description")
+    report_updated = report.get("report_updated")
 
     base_text = f'{base_depth:.1f}"' if base_depth is not None else "N/A"
     snowfall_text = (
@@ -807,7 +834,10 @@ def format_official_snow_report(report):
         lines.append(f"Resort-reported temperature: {temperature:.1f}°F")
     if weather:
         lines.append(f"Current conditions: {weather}")
+    if report_updated:
+        lines.append(f"Hunter report updated: {report_updated}")
 
+    lines.append("Source: Hunter Mountain official snow-report webpage")
     return "\n".join(lines) + "\n\n"
 
 
