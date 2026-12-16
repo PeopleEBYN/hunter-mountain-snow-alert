@@ -652,16 +652,34 @@ HUNTER_SNOW_REPORT_URL = (
 
 
 def get_hunter_official_snow_report():
-    """Retrieve Hunter's official snow report; fail gracefully."""
+    """Retrieve Hunter's official snow report and log useful API diagnostics."""
     print("Retrieving official Hunter Mountain snow report...")
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.huntermtn.com/the-mountain/"
+        "mountain-conditions/snow-and-weather-report.aspx",
+    }
 
     for attempt in range(1, 4):
         try:
             response = requests.get(
                 HUNTER_SNOW_REPORT_URL,
                 params={"_": int(time.time() * 1000)},
-                headers={"User-Agent": "Mozilla/5.0"},
+                headers=headers,
                 timeout=(15, 45),
+            )
+
+            print(
+                "Hunter API response: "
+                f"HTTP {response.status_code}; "
+                f"Content-Type={response.headers.get('Content-Type', 'not provided')}; "
+                f"Body length={len(response.text)} characters."
             )
 
             if response.status_code in (429, 500, 502, 503, 504):
@@ -675,7 +693,20 @@ def get_hunter_official_snow_report():
                     continue
 
             response.raise_for_status()
-            data = response.json()
+
+            if not response.text.strip():
+                raise ValueError("Hunter API returned an empty response body.")
+
+            try:
+                data = response.json()
+            except ValueError as error:
+                preview = response.text[:350].replace("\n", " ").replace("\r", " ")
+                print(f"Hunter API response preview: {preview!r}")
+                raise ValueError(
+                    "Hunter API did not return JSON "
+                    f"(HTTP {response.status_code}, "
+                    f"Content-Type={response.headers.get('Content-Type', 'unknown')})."
+                ) from error
 
             report = {
                 "base_depth_inches": None,
@@ -684,7 +715,10 @@ def get_hunter_official_snow_report():
                 "weather_description": data.get("WeatherShortDescription"),
             }
 
-            for section in data.get("SnowReportSections", []):
+            sections = data.get("SnowReportSections", [])
+            print(f"Hunter API returned {len(sections)} snow-report sections.")
+
+            for section in sections:
                 description = (
                     section.get("Description", "")
                     .replace("<br/>", " ")
@@ -706,7 +740,11 @@ def get_hunter_official_snow_report():
                 elif "24 hour" in description:
                     report["snowfall_24h_inches"] = inches
 
-            print("Official Hunter snow report retrieved.")
+            print(
+                "Official Hunter snow report retrieved: "
+                f"Base depth={report['base_depth_inches']}; "
+                f"24-hour snowfall={report['snowfall_24h_inches']}."
+            )
             return report
 
         except (
