@@ -681,6 +681,17 @@ def get_hunter_official_snow_report():
                 f"Content-Type={response.headers.get('Content-Type', 'not provided')}; "
                 f"Body length={len(response.text)} characters."
             )
+            print(f"Hunter API final URL: {response.url}")
+            if response.history:
+                print("Hunter API redirect chain:")
+                for redirect in response.history:
+                    print(
+                        f"  HTTP {redirect.status_code}: "
+                        f"{redirect.url} -> "
+                        f"{redirect.headers.get('Location', '(no Location header)')}"
+                    )
+            else:
+                print("Hunter API redirect chain: none")
 
             if response.status_code in (429, 500, 502, 503, 504):
                 if attempt < 3:
