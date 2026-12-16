@@ -640,6 +640,128 @@ def get_forecast(location_name, location):
     }
 
 
+
+# ============================================================
+# OFFICIAL HUNTER MOUNTAIN SNOW REPORT
+# ============================================================
+
+HUNTER_SNOW_REPORT_URL = (
+    "https://www.huntermtn.com/api/"
+    "PageApi/GetWeatherDataForHeader"
+)
+
+
+def get_hunter_official_snow_report():
+    """Retrieve Hunter's official snow report; fail gracefully."""
+    print("Retrieving official Hunter Mountain snow report...")
+
+    for attempt in range(1, 4):
+        try:
+            response = requests.get(
+                HUNTER_SNOW_REPORT_URL,
+                params={"_": int(time.time() * 1000)},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=(15, 45),
+            )
+
+            if response.status_code in (429, 500, 502, 503, 504):
+                if attempt < 3:
+                    wait_seconds = 5 * attempt
+                    print(
+                        f"Hunter API returned {response.status_code}; "
+                        f"retrying in {wait_seconds}s..."
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+
+            response.raise_for_status()
+            data = response.json()
+
+            report = {
+                "base_depth_inches": None,
+                "snowfall_24h_inches": None,
+                "current_temperature_f": data.get("CurrentTempStandard"),
+                "weather_description": data.get("WeatherShortDescription"),
+            }
+
+            for section in data.get("SnowReportSections", []):
+                description = (
+                    section.get("Description", "")
+                    .replace("<br/>", " ")
+                    .replace("<br />", " ")
+                    .replace("<br>", " ")
+                    .lower()
+                )
+                inches = section.get("Depth", {}).get("Inches")
+                if inches is None:
+                    continue
+
+                try:
+                    inches = float(inches)
+                except (TypeError, ValueError):
+                    continue
+
+                if "base" in description:
+                    report["base_depth_inches"] = inches
+                elif "24 hour" in description:
+                    report["snowfall_24h_inches"] = inches
+
+            print("Official Hunter snow report retrieved.")
+            return report
+
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+        ) as error:
+            if attempt < 3:
+                wait_seconds = 5 * attempt
+                print(
+                    f"Hunter API connection issue: {error}; "
+                    f"retrying in {wait_seconds}s..."
+                )
+                time.sleep(wait_seconds)
+            else:
+                print(f"Could not retrieve Hunter's official report: {error}")
+
+        except (requests.exceptions.RequestException, ValueError, TypeError) as error:
+            print(f"Could not retrieve Hunter's official report: {error}")
+            break
+
+    return None
+
+
+def format_official_snow_report(report):
+    """Format official resort-reported values without assuming they exist."""
+    if not report:
+        return (
+            "🏔️ <b>OFFICIAL HUNTER SNOW REPORT</b>\n"
+            "Currently unavailable.\n\n"
+        )
+
+    base_depth = report.get("base_depth_inches")
+    snowfall_24h = report.get("snowfall_24h_inches")
+    temperature = report.get("current_temperature_f")
+    weather = report.get("weather_description")
+
+    base_text = f'{base_depth:.1f}"' if base_depth is not None else "N/A"
+    snowfall_text = (
+        f'{snowfall_24h:.1f}"' if snowfall_24h is not None else "N/A"
+    )
+
+    lines = [
+        "🏔️ <b>OFFICIAL HUNTER SNOW REPORT</b>",
+        f"Resort base depth: <b>{base_text}</b>",
+        f"24-hour snowfall: <b>{snowfall_text}</b>",
+    ]
+
+    if temperature is not None:
+        lines.append(f"Resort-reported temperature: {temperature:.1f}°F")
+    if weather:
+        lines.append(f"Current conditions: {weather}")
+
+    return "\n".join(lines) + "\n\n"
+
+
 # ============================================================
 # FORMAT TELEGRAM REPORT
 # ============================================================
@@ -703,7 +825,7 @@ def format_location_report(forecast):
     )
 
 
-def format_telegram_message(forecasts, alert_type):
+def format_telegram_message(forecasts, alert_type, official_snow_report=None):
     """Create the complete Telegram message."""
 
     now = datetime.now(TIMEZONE).strftime(
@@ -715,6 +837,8 @@ def format_telegram_message(forecasts, alert_type):
         f"{alert_type}\n"
         f"🕒 Updated: {now}\n\n"
     )
+
+    message += format_official_snow_report(official_snow_report)
 
     for forecast in forecasts:
         message += (
@@ -861,6 +985,9 @@ def main():
         )
 
     # --------------------------------------------------------
+    # Hunter's official report is supplementary; failures do not stop forecasts.
+    official_snow_report = get_hunter_official_snow_report()
+
     # TEST MODE
     # --------------------------------------------------------
 
@@ -871,6 +998,7 @@ def main():
         message = format_telegram_message(
             forecasts,
             "🧪 TEST REPORT",
+            official_snow_report,
         )
 
         send_telegram_message(message)
@@ -886,6 +1014,7 @@ def main():
     # --------------------------------------------------------
 
     alert_locations = []
+    new_alert_locations = []
 
     for forecast in forecasts:
 
@@ -894,13 +1023,15 @@ def main():
         location_state = (
             state["locations"][location_name]
         )
+        was_already_active = location_state.get("active_alert", False)
 
         if should_send_alert(
             forecast,
             location_state,
         ):
-
             alert_locations.append(location_name)
+            if not was_already_active:
+                new_alert_locations.append(location_name)
 
     # --------------------------------------------------------
     # Send alert if needed
@@ -910,18 +1041,14 @@ def main():
 
         alert_type = (
             "🌨️ New snowfall forecast!"
-            if any(
-                not state["locations"][name][
-                    "active_alert"
-                ]
-                for name in alert_locations
-            )
+            if new_alert_locations
             else "📈 Snowfall forecast updated!"
         )
 
         message = format_telegram_message(
             forecasts,
             alert_type,
+            official_snow_report,
         )
 
         send_telegram_message(message)
